@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dependabot now skips 2.6.0. github/codeql-action/upload-sarif 4.39.4.
 - README: new "Docker or Podman" section.
 
+### Fixed
+
+- `--repo` with a local key file: the key was not found in the container when
+  the spec had spaces around `=` (`key = ./k.gpg`) or the path held glob
+  characters such as `[`, because the path was swapped by pattern substitution.
+- `restore` no longer moves numbered backup copies (`NAME.~1~`) into
+  `sources.list.d`, where apt only warns about them.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added

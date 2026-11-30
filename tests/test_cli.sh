@@ -289,6 +289,14 @@ grep -v '" 404 ' "$tmp/mm.log" >"$tmp/mm-clean.log"
 expect "404 report: clean log is not an error" 0 "^$" -- "$S" _missing -m "$tmp/mm" <"$tmp/mm-clean.log"
 expect "404 report: empty log is not an error" 0 "^$" -- "$S" _missing -m "$tmp/mm" </dev/null
 
+# A local key file is swapped for its in-container path, whatever the spacing
+rwk_fn="$(sed -n '/^parse_repo() {/,/^}/p; /^repo_with_key() {/,/^}/p' "$S")"
+rwk_run() { bash -c 'die() { echo "$*"; exit 1; }; eval "$1"; repo_with_key "$2" /keys-in/0' _ "$rwk_fn" "$1"; }
+expect "repo key path rewritten"          0 "^name=x;url=https://e.com;suites=a;components=b;key=/keys-in/0$" \
+  -- rwk_run "name=x;url=https://e.com;suites=a;components=b;key=$tmp/k.gpg"
+expect "repo key path rewritten (spaces)" 0 "^name=x;url=https://e.com;suites=a;components=b;key=/keys-in/0$" \
+  -- rwk_run "name=x; url=https://e.com/ ; suites=a; components=b; key = $tmp/k[1].gpg"
+
 # The airgap.conf.example must be valid bash
 expect "example config parses"  0 ""                        -- bash -n "$root/airgap.conf.example"
 

@@ -248,6 +248,14 @@ parse_repo() {
   [[ -n "$R_KEY" ]] || die "--repo '$R_NAME' needs key=URL-or-file"
 }
 
+# Rewrite a repo SPEC so that its key is KEY (the path a local key file is
+# mounted at in the container). Rebuilt from the parsed fields, so spaces
+# around "=" and glob characters in the original key path do not matter.
+repo_with_key() {  # SPEC KEY
+  parse_repo "$1"
+  echo "name=$R_NAME;url=$R_URL;suites=$R_SUITES;components=$R_COMPONENTS;key=$2"
+}
+
 # ============================================================================
 # DOWNLOAD (online host side)
 # ============================================================================
@@ -343,7 +351,7 @@ EOF
     if [[ ! "$R_KEY" =~ ^https?:// ]]; then
       [[ -r "$R_KEY" ]] || die "key file '$R_KEY' for repo '$R_NAME' not readable"
       mounts+=(-v "$(readlink -f "$R_KEY"):/keys-in/$i:ro")
-      r="${r/key=$R_KEY/key=/keys-in/$i}"
+      r="$(repo_with_key "$r" "/keys-in/$i")"
     fi
     newrepos+=("$r"); i=$((i + 1))
   done
@@ -1326,7 +1334,11 @@ cmd_restore() {
   if [[ -f "$BACKUP_ROOT/ACTIVE" ]]; then
     local b; b="$(cat "$BACKUP_ROOT/ACTIVE")"
     if [[ -f "$b/sources.list" ]]; then cp -a "$b/sources.list" /etc/apt/sources.list; fi
-    shopt -s nullglob; for f in "$b"/sources.list.d/*; do mv "$f" /etc/apt/sources.list.d/; done; shopt -u nullglob
+    # numbered copies (NAME.~1~) from disabling the same file twice stay in the
+    # backup: apt would only warn about their invalid file extension
+    shopt -s nullglob
+    for f in "$b"/sources.list.d/*; do [[ "$f" == *.~[0-9]*~ ]] || mv "$f" /etc/apt/sources.list.d/; done
+    shopt -u nullglob
     rm -f "$BACKUP_ROOT/ACTIVE"
     log "Original apt sources restored from $b"
   else
