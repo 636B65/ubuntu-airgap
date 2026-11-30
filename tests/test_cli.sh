@@ -5,6 +5,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="$root/ubuntu-airgap.sh"
 pass=0 fail=0
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+# keep the tests' own log out of ~/.local/state and /var/log
+export UBUNTU_AIRGAP_LOG="$tmp/default.log"
 
 ok()   { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad()  { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [[ -n "${2:-}" ]] && printf '     %s\n' "$2"; }
@@ -288,6 +290,51 @@ fi
 grep -v '" 404 ' "$tmp/mm.log" >"$tmp/mm-clean.log"
 expect "404 report: clean log is not an error" 0 "^$" -- "$S" _missing -m "$tmp/mm" <"$tmp/mm-clean.log"
 expect "404 report: empty log is not an error" 0 "^$" -- "$S" _missing -m "$tmp/mm" </dev/null
+
+# A local key file is swapped for its in-container path, whatever the spacing
+rwk_fn="$(sed -n '/^trim() /p; /^parse_repo() {/,/^}/p; /^repo_with_key() {/,/^}/p' "$S")"
+rwk_run() { bash -c 'die() { echo "$*"; exit 1; }; eval "$1"; repo_with_key "$2" /keys-in/0' _ "$rwk_fn" "$1"; }
+expect "repo key path rewritten"          0 "^name=x;url=https://e.com;suites=a;components=b;key=/keys-in/0$" \
+  -- rwk_run "name=x;url=https://e.com;suites=a;components=b;key=$tmp/k.gpg"
+expect "repo key path rewritten (spaces)" 0 "^name=x;url=https://e.com;suites=a;components=b;key=/keys-in/0$" \
+  -- rwk_run "name=x; url=https://e.com/ ; suites=a; components=b; key = $tmp/k[1].gpg"
+
+# Quotes in a spec are kept as they are (xargs used to fail on them)
+expect "repo spec with a quote"   0 "key=/keys-in/0$" -- rwk_run "name=x;url=https://e.com/it's;suites=a;components=b;key=k"
+csv_fn="$(sed -n '/^csv_to_space() {/,/^}/p' "$S")"
+expect "csv_to_space"             0 "^a b c$" -- bash -c "$csv_fn"'; csv_to_space " a, b,,c ,"'
+expect "duplicate repo names"     nonzero "used twice" -- "$S" download -d "$tmp/m" \
+  --repo "name=x;url=https://e.com;suites=a;components=b;key=https://e.com/k" \
+  --repo "name=x;url=https://f.com;suites=a;components=b;key=https://f.com/k"
+expect "duplicate PPAs"           nonzero "ppa-a-b' is used twice" -- bash -c \
+  "$(sed -n '/^trim() /p; /^parse_repo() {/,/^}/p; /^check_repo_names() {/,/^}/p' "$S")"'
+   die() { echo "$*"; exit 1; }; REPOS=("name=ppa-a-b;url=https://x;suites=s;components=main;key=k" "name=ppa-a-b;url=https://x;suites=s;components=main;key=k"); check_repo_names'
+
+# Image tags: digests and odd characters give a valid tag
+tag_fn="$(sed -n '/^image_tag() {/,/^}/p' "$S")"
+expect "image tag: name:tag"      0 "^ubuntu-26.04$"               -- bash -c "$tag_fn"'; image_tag ubuntu:26.04'
+expect "image tag: digest"        0 "^ubuntu-sha256-abc$"          -- bash -c "$tag_fn"'; image_tag ubuntu@sha256:abc'
+expect "image tag: registry"      0 "^_ocalhost-5000-x-y$"         -- bash -c "$tag_fn"'; image_tag .ocalhost:5000/x/y'
+long="$(printf 'a%.0s' {1..200})"
+expect "image tag: max 128"       0 "^.{128}$"                     -- bash -c "$tag_fn; image_tag $long"
+expect "image is refreshed daily" 0 "^docker build -q --build-arg REFRESH=[0-9]{4}-[0-9]{2}-[0-9]{2} " -- cat "$tmp/engine.log"
+
+# Log file: created with its directory, appended to, no colour codes; --no-log
+lg="$tmp/logs/new/dir/run.log"
+expect "log: error also on screen" nonzero "--dest DIR is required" -- "$S" download --log "$lg"
+expect "log: file created"        0 "--dest DIR is required"  -- cat "$lg"
+expect "log: header with command" 0 "^===== .* ubuntu-airgap.sh $ver  download --log " -- cat "$lg"
+"$S" download --log "$lg" >/dev/null 2>&1
+expect "log: appended"            0 "^2$" -- grep -c "^=====" "$lg"
+expect "log: no colour codes"     1 "" -- grep -q $'\e' "$lg"
+expect "log: env default"         0 "--dest DIR" -- cat "$tmp/default.log"
+"$S" download --log "$tmp/nolog/x.log" --no-log >/dev/null 2>&1
+expect "log: --no-log"            1 "" -- test -e "$tmp/nolog"
+one_line() { "$@" 2>&1 | tr '\n' ' '; }
+expect "log: unwritable is a warning" nonzero "cannot write log file.*--dest DIR is required" \
+  -- one_line "$S" download --log /proc/nonexistent/x.log
+"$S" help --log "$tmp/help.log" >/dev/null
+expect "log: not for help"        1 "" -- test -e "$tmp/help.log"
 
 # The airgap.conf.example must be valid bash
 expect "example config parses"  0 ""                        -- bash -n "$root/airgap.conf.example"

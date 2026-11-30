@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 trap 'printf "ERROR: unexpected failure at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 SCRIPT_NAME="ubuntu-airgap.sh"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "$SELF")"
@@ -55,6 +55,7 @@ KEEP_SERVING=0
 PHASED_ALL=1
 INSTALL_SETUP_DEBS=0
 NO_SNAPS=0
+LOG_FILE="${UBUNTU_AIRGAP_LOG:-}"          # "" = default location, "none" = no log file
 
 SOURCES_FILE="/etc/apt/sources.list.d/ubuntu-airgap.sources"
 APT_CONF_FILE="/etc/apt/apt.conf.d/90ubuntu-airgap"
@@ -67,7 +68,9 @@ SERVER_LOG="/var/log/ubuntu-airgap-http.log"
 # ----------------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------------
-if [[ -t 1 ]]; then C_B=$'\e[1m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_0=$'\e[0m'
+# Checked once, before the output is sent through the log file's tee
+STDOUT_TTY=0; [[ -t 1 ]] && STDOUT_TTY=1
+if [[ $STDOUT_TTY -eq 1 ]]; then C_B=$'\e[1m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_0=$'\e[0m'
 else C_B=""; C_G=""; C_Y=""; C_R=""; C_0=""; fi
 # curl retries transient errors (timeouts, 408/429/5xx) with exponential
 # backoff for up to 15 min, so a short server outage does not fail a download
@@ -76,7 +79,15 @@ CURL_RETRY=(--retry 10 --retry-max-time 900)
 log()  { printf '%s==>%s %s\n' "$C_G$C_B" "$C_0" "$*"; }
 warn() { printf '%sWARNING:%s %s\n' "$C_Y$C_B" "$C_0" "$*" >&2; }
 die()  { printf '%sERROR:%s %s\n' "$C_R$C_B" "$C_0" "$*" >&2; exit 1; }
-csv_to_space() { tr ',' ' ' <<<"$1" | xargs; }
+# Strip leading/trailing whitespace (pure bash: xargs would choke on quotes)
+trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
+# "a, b,,c" -> "a b c"
+csv_to_space() {
+  local x a=() out=()
+  IFS=$', \t' read -ra a <<<"$1"
+  for x in "${a[@]}"; do if [[ -n "$x" ]]; then out+=("$x"); fi; done
+  echo "${out[*]}"
+}
 
 usage() {
 cat <<EOF
@@ -132,6 +143,13 @@ ${C_B}DOWNLOAD OPTIONS${C_0}
                             else Podman, each tried without and then with sudo)
   --dry-run                 Fetch indexes only and report how much would be downloaded.
   --debmirror-arg ARG       Pass an extra argument to debmirror (repeatable).
+
+${C_B}LOGGING (download, install, snaps, serve, restore)${C_0}
+  --log FILE                Also write all output to FILE (created, with its
+                            directory, if missing; appended to). Default:
+                            /var/log/ubuntu-airgap.log as root, else
+                            \${XDG_STATE_HOME:-~/.local/state}/ubuntu-airgap/ubuntu-airgap.log
+  --no-log                  Do not write a log file
 
 ${C_B}INSTALL / SERVE OPTIONS${C_0}
   -m, --mirror DIR          Mirror directory (default: the directory holding this
@@ -217,6 +235,8 @@ while [[ $# -gt 0 ]]; do
     --no-upgrade)       NO_UPGRADE=1 ;;
     --keep-serving)     KEEP_SERVING=1 ;;
     --no-phased-all)    PHASED_ALL=0 ;;
+    --log)              LOG_FILE="$2"; shift ;;
+    --no-log)           LOG_FILE=none ;;
     -h|--help)          CMD=help ;;
     *) die "unknown option '$1' (see: $0 help)" ;;
   esac
@@ -230,10 +250,10 @@ done
 # Parse an extra-repo SPEC into R_NAME R_URL R_SUITES R_COMPONENTS R_KEY
 parse_repo() {
   R_NAME=""; R_URL=""; R_SUITES=""; R_COMPONENTS=""; R_KEY=""
-  local kv k v
+  local kv k v kvs=()
   IFS=';' read -ra kvs <<<"$1"
   for kv in "${kvs[@]}"; do
-    k="$(xargs <<<"${kv%%=*}")"; v="$(xargs <<<"${kv#*=}")"
+    k="$(trim "${kv%%=*}")"; v="$(trim "${kv#*=}")"
     case "$k" in
       name) R_NAME="$v" ;; url) R_URL="${v%/}" ;; suites|suite) R_SUITES="$v" ;;
       components|component) R_COMPONENTS="$v" ;; key) R_KEY="$v" ;;
@@ -246,6 +266,69 @@ parse_repo() {
   [[ -n "$R_SUITES" ]] || die "--repo '$R_NAME' needs suites=..."
   [[ -n "$R_COMPONENTS" ]] || die "--repo '$R_NAME' needs components=... (flat repositories are not supported)"
   [[ -n "$R_KEY" ]] || die "--repo '$R_NAME' needs key=URL-or-file"
+}
+
+# Rewrite a repo SPEC so that its key is KEY (the path a local key file is
+# mounted at in the container). Rebuilt from the parsed fields, so spaces
+# around "=" and glob characters in the original key path do not matter.
+repo_with_key() {  # SPEC KEY
+  parse_repo "$1"
+  echo "name=$R_NAME;url=$R_URL;suites=$R_SUITES;components=$R_COMPONENTS;key=$2"
+}
+
+# Every repository (--repo, --ppa, --repo-deb) is mirrored to repos/NAME, so
+# the names must be unique
+check_repo_names() {
+  local r seen=" "
+  for r in "${REPOS[@]}"; do
+    parse_repo "$r"
+    if [[ "$seen" == *" $R_NAME "* ]]; then
+      die "repository name '$R_NAME' is used twice (the same --repo, --ppa or --repo-deb given twice?)"
+    fi
+    seen+="$R_NAME "
+  done
+}
+
+# ----------------------------------------------------------------------------
+# Log file: everything printed (stdout + stderr) is also appended to LOG_FILE,
+# without colour codes. The terminal output is unchanged.
+# ----------------------------------------------------------------------------
+LOG_FD=""; LOG_PIDS=(); STDOUT_FD=""; STDERR_FD=""
+default_log_file() {
+  if [[ $EUID -eq 0 ]]; then echo /var/log/ubuntu-airgap.log
+  else echo "${XDG_STATE_HOME:-${HOME:-.}/.local/state}/ubuntu-airgap/ubuntu-airgap.log"; fi
+}
+start_log() {  # ARGS...: the command line, for the header
+  [[ "$LOG_FILE" != none ]] || return 0
+  [[ -n "$LOG_FILE" ]] || LOG_FILE="$(default_log_file)"
+  # root must not follow a planted symlink
+  if [[ $EUID -eq 0 && -L "$LOG_FILE" ]] || ! mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null \
+     || ! { : >>"$LOG_FILE"; } 2>/dev/null; then
+    warn "cannot write log file '$LOG_FILE'; continuing without one"; LOG_FILE=none; return 0
+  fi
+  LOG_FILE="$(readlink -f "$LOG_FILE")"
+  exec {STDOUT_FD}>&1 {STDERR_FD}>&2
+  # One writer for the file, so stdout and stderr lines arrive in order. The
+  # helpers ignore Ctrl-C/TERM: they end when the script closes its output.
+  exec {LOG_FD}> >(trap '' INT TERM; exec sed -u $'s/\e\\[[0-9;?]*[A-Za-z]//g' >>"$LOG_FILE")
+  LOG_PIDS+=("$!")
+  exec > >(trap '' INT TERM; exec tee "/dev/fd/$LOG_FD")
+  LOG_PIDS+=("$!")
+  exec 2> >(trap '' INT TERM; exec tee "/dev/fd/$LOG_FD" >&2)
+  LOG_PIDS+=("$!")
+  printf '\n===== %s  %s %s  %s %s\n' "$(date '+%F %T %z')" "$SCRIPT_NAME" "$VERSION" "$CMD" "$*" >&"$LOG_FD"
+  log "Log file: $LOG_FILE"
+}
+finish_log() {
+  [[ -n "$LOG_FD" ]] || return 0
+  exec 1>&"$STDOUT_FD" 2>&"$STDERR_FD" {LOG_FD}>&-
+  LOG_FD=""
+  local p _
+  for _ in $(seq 50); do               # let tee/sed flush (at most ~5 s)
+    for p in "${LOG_PIDS[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
+    [[ -n "$p" ]] || break
+    sleep 0.1
+  done
 }
 
 # ============================================================================
@@ -285,6 +368,14 @@ qualify_image() {
   else echo "$img"; fi
 }
 
+# A valid image tag for IMAGE ([A-Za-z0-9_.-], max 128, not starting with . or -)
+# e.g. ubuntu@sha256:abc -> ubuntu-sha256-abc
+image_tag() {
+  local t="${1//[^A-Za-z0-9_.-]/-}"
+  [[ "$t" == [.-]* ]] && t="_${t:1}"
+  echo "${t:0:128}"
+}
+
 cmd_download() {
   # Validate everything before starting a container
   [[ -n "$DEST" ]] || die "--dest DIR is required"
@@ -308,6 +399,7 @@ cmd_download() {
     fi
   done
   [[ "$ENGINE" =~ ^(auto|docker|podman)$ ]] || die "--engine must be auto, docker or podman (got '$ENGINE')"
+  check_repo_names
 
   mkdir -p "$DEST"; DEST="$(readlink -f "$DEST")"
   engine_cmd
@@ -323,18 +415,27 @@ cmd_download() {
     # SELinux hosts (Fedora, RHEL) would block the bind mounts otherwise
     run_opts+=(--security-opt label=disable)
   fi
-  local img="ubuntu-airgap-mirror:${BASE_IMAGE//[:\/]/-}"
+  local img; img="ubuntu-airgap-mirror:$(image_tag "$BASE_IMAGE")"
   log "Preparing container image $img (from $base)"
-  local ctx; ctx="$(mktemp -d)"
+  local ctx old new; ctx="$(mktemp -d)"
+  # REFRESH changes once a day, so the tools (debmirror, snapd, keyring) are
+  # reinstalled from current packages instead of a build cached forever
   cat >"$ctx/Dockerfile" <<EOF
 FROM $base
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+ARG REFRESH
+RUN echo "packages as of \$REFRESH" && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
       debmirror gpgv gnupg ca-certificates curl xz-utils bzip2 python3 python3-yaml \\
       ubuntu-keyring snapd squashfs-tools \\
     && rm -rf /var/lib/apt/lists/*
 EOF
-  "${DOCKER[@]}" build -q -t "$img" "$ctx" >/dev/null || { rm -rf "$ctx"; die "building image $img failed"; }
+  old="$("${DOCKER[@]}" image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)"
+  "${DOCKER[@]}" build -q --build-arg "REFRESH=$(date -u +%F)" -t "$img" "$ctx" >/dev/null \
+    || { rm -rf "$ctx"; die "building image $img failed"; }
   rm -rf "$ctx"
+  new="$("${DOCKER[@]}" image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)"
+  if [[ -n "$old" && "$old" != "$new" ]]; then        # drop yesterday's image
+    "${DOCKER[@]}" rmi "$old" >/dev/null 2>&1 || true
+  fi
 
   # Key files given as local paths are mounted into the container
   local mounts=() i=0 newrepos=()
@@ -343,7 +444,7 @@ EOF
     if [[ ! "$R_KEY" =~ ^https?:// ]]; then
       [[ -r "$R_KEY" ]] || die "key file '$R_KEY' for repo '$R_NAME' not readable"
       mounts+=(-v "$(readlink -f "$R_KEY"):/keys-in/$i:ro")
-      r="${r/key=$R_KEY/key=/keys-in/$i}"
+      r="$(repo_with_key "$r" "/keys-in/$i")"
     fi
     newrepos+=("$r"); i=$((i + 1))
   done
@@ -357,7 +458,7 @@ EOF
     fi
   done
 
-  local tty=(); [[ -t 1 ]] && tty=(-t)
+  local tty=(); [[ $STDOUT_TTY -eq 1 && -t 0 ]] && tty=(-t)
   local flags=()
   if [[ $AMD64V3 -eq 1 ]]; then flags+=(--amd64v3); fi
   if [[ $CONTENTS -eq 1 ]]; then flags+=(--contents); fi
@@ -428,7 +529,7 @@ PERL
     if [[ -n "$PACKAGE_FILTER" && -d "$target" ]] && [[ -z "$(find "$target" -name '*.deb' -print -quit)" ]]; then
       rm -rf "$target"
     fi
-    if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -f "$out"; return 0; fi
+    if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -rf "$out" "$ualib"; return 0; fi
     # Empty pocket: nothing in it matches --package-filter, but the directory
     # still holds .debs from an earlier run, so debmirror's anti-nuke check
     # refuses. Those .debs no longer match the filter (debmirror's cleanup
@@ -436,14 +537,14 @@ PERL
     if [[ -n "$PACKAGE_FILTER" ]] && grep -q '^No packages after parsing' "$out"; then
       warn "no packages in $dists ($sections) match --package-filter; mirroring index files only"
       rm -rf "$target"
-      if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -f "$out"; return 0; fi
+      if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -rf "$out" "$ualib"; return 0; fi
     fi
     [[ $try -lt 5 ]] || break
     delay=$((60 * 2 ** (try - 1)))
     warn "debmirror failed (attempt $try/5), retrying in $((delay / 60)) min..."
     sleep "$delay"
   done
-  rm -f "$out"
+  rm -rf "$out" "$ualib"
   die "debmirror failed for $method://$host/$root"
 }
 
@@ -840,13 +941,26 @@ expand_extras() {
     s="$(python3 -I -c "$PY_HELPER" ppa "$p" "$RELEASE" "$work")" || die "cannot resolve ppa:$p"
     REPOS+=("$s")
   done
+  local n=0 w name stored=" "
   for d in "${REPO_DEBS[@]}"; do
     log "Reading repository setup package $d"
+    n=$((n + 1)); w="$work/deb-$n"; mkdir -p "$w"     # own directory: same file names don't clash
     if [[ "$d" =~ ^https?:// ]]; then
-      f="$work/$(basename "${d%%\?*}")"
+      f="${d%%[?#]*}"; f="$w/$(basename "${f%/}")"
       curl -fsSL "${CURL_RETRY[@]}" -o "$f" "$d" || die "cannot download $d"
     else f="$d"; fi
-    python3 -I -c "$PY_HELPER" deb "$f" "$work" >"$work/out.tsv" || die "cannot use $d"
+    # stored as setup-debs/NAME: use PACKAGE_VERSION_ARCH.deb when the file
+    # name is not a plain *.deb (apt-get install needs the .deb suffix) or
+    # another --repo-deb already has that name
+    name="$(basename "$f")"
+    if [[ "$name" != *.deb || "$name" =~ [[:space:]\|] || "$stored" == *" $name "* ]]; then
+      name="$(dpkg-deb -f "$f" Package)_$(dpkg-deb -f "$f" Version)_$(dpkg-deb -f "$f" Architecture).deb" \
+        || die "$d is not a .deb package"
+      name="${name//:/%3a}"
+      [[ "$stored" != *" $name "* ]] || die "--repo-deb $name is given twice"
+    fi
+    stored+="$name "
+    python3 -I -c "$PY_HELPER" deb "$f" "$w" >"$w/out.tsv" || die "cannot use $d"
     while IFS=$'\t' read -r kind val; do
       case "$kind" in
         repo) REPOS+=("$val"); parse_repo "$val"; log "  found repo $R_NAME: $R_URL $R_SUITES [$R_COMPONENTS]" ;;
@@ -857,10 +971,10 @@ expand_extras() {
           fi
           log "  found apt pinning file ${val#*|}" ;;
       esac
-    done <"$work/out.tsv"
+    done <"$w/out.tsv"
     if [[ $DRY_RUN -eq 0 ]]; then
-      mkdir -p "$m/setup-debs"; cp -f "$f" "$m/setup-debs/"
-      echo "setupdeb|setup-debs/$(basename "$f")" >>"$manifest"
+      mkdir -p "$m/setup-debs"; cp -f "$f" "$m/setup-debs/$name"
+      echo "setupdeb|setup-debs/$name" >>"$manifest"
     fi
   done
 }
@@ -942,6 +1056,7 @@ cmd_container() {
   } >"$manifest_tmp"
 
   expand_extras "$m" "$manifest_tmp"
+  check_repo_names
 
   # --- Ubuntu archive ------------------------------------------------------
   cp -f /usr/share/keyrings/ubuntu-archive-keyring.gpg "$m/keys/ubuntu-archive-keyring.gpg"
@@ -1009,10 +1124,13 @@ start_server() {
     SERVER_LOG="$(mktemp -t ubuntu-airgap-http.XXXXXX.log)"
   fi
   log "Serving $MIRROR_DIR on http://$BIND:$PORT/ (log: $SERVER_LOG)"
-  "${runas[@]}" python3 -m http.server "$PORT" --bind "$BIND" --directory "$MIRROR_DIR" \
-      >>"$SERVER_LOG" 2>&1 &
+  # (the server must not hold the log file's pipes open)
+  (
+    for fd in $LOG_FD $STDOUT_FD $STDERR_FD; do eval "exec $fd>&-"; done
+    exec "${runas[@]}" python3 -m http.server "$PORT" --bind "$BIND" --directory "$MIRROR_DIR"
+  ) >>"$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
-  trap stop_server EXIT INT TERM
+  trap stop_server INT TERM
   for _ in $(seq 50); do
     (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
     kill -0 "$SERVER_PID" 2>/dev/null || { cat "$SERVER_LOG" >&2; die "http.server failed to start"; }
@@ -1294,9 +1412,13 @@ cmd_install() {
   else
     local yes=(); [[ $ASSUME_YES -eq 1 ]] && yes=(-y)
     check_variant_switches
-    log "apt $UPGRADE_CMD"
+    log "apt-get $UPGRADE_CMD"
+    # apt-get, not apt: the output goes through the log file's pipe, where apt
+    # warns that it has no stable CLI. Upgrade-Allow-New gives apt's behaviour.
+    local up=(apt-get "$UPGRADE_CMD")
+    [[ "$UPGRADE_CMD" == upgrade ]] && up+=(-o APT::Get::Upgrade-Allow-New=true)
     DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-$([[ $ASSUME_YES -eq 1 ]] && echo noninteractive || echo readline)}" \
-      apt "$UPGRADE_CMD" "${yes[@]}" "${ALLOW_VARIANT_SWITCH[@]}"
+      "${up[@]}" "${yes[@]}" "${ALLOW_VARIANT_SWITCH[@]}"
     report_404
     report_kept_back
     if [[ -f /var/run/reboot-required ]]; then warn "a reboot is required to finish the upgrade"; fi
@@ -1326,13 +1448,23 @@ cmd_restore() {
   if [[ -f "$BACKUP_ROOT/ACTIVE" ]]; then
     local b; b="$(cat "$BACKUP_ROOT/ACTIVE")"
     if [[ -f "$b/sources.list" ]]; then cp -a "$b/sources.list" /etc/apt/sources.list; fi
-    shopt -s nullglob; for f in "$b"/sources.list.d/*; do mv "$f" /etc/apt/sources.list.d/; done; shopt -u nullglob
+    # numbered copies (NAME.~1~) from disabling the same file twice stay in the
+    # backup: apt would only warn about their invalid file extension
+    shopt -s nullglob
+    for f in "$b"/sources.list.d/*; do [[ "$f" == *.~[0-9]*~ ]] || mv "$f" /etc/apt/sources.list.d/; done
+    shopt -u nullglob
     rm -f "$BACKUP_ROOT/ACTIVE"
     log "Original apt sources restored from $b"
   else
     warn "no backup found; removed offline configuration only"
   fi
 }
+
+on_exit() { stop_server; finish_log; }
+trap on_exit EXIT
+case "$CMD" in
+  download|install|snaps|serve|restore) start_log "${args[@]}" ;;
+esac
 
 case "$CMD" in
   download)   cmd_download ;;
