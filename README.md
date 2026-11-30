@@ -11,7 +11,7 @@ Keep an **air-gapped Ubuntu 26.04 LTS** ("resolute") machine up to date with a
 | Where | Command | What happens |
 |---|---|---|
 | Online machine | `./ubuntu-airgap.sh download -d /media/disk/mirror` | Starts an `ubuntu:26.04` container (Docker or Podman) that builds/refreshes a mirror (`dists/` + `pool/`, the original **signed** `InRelease` files) with `debmirror`, plus any extra repositories, PPAs and vendor repos you add. |
-| Air-gapped machine | `sudo /media/disk/mirror/ubuntu-airgap.sh install` | Serves the mirror with `python3 -m http.server`, points apt at it, runs `apt update` and `apt upgrade`. |
+| Air-gapped machine | `sudo /media/disk/mirror/ubuntu-airgap.sh install` | Serves the mirror with `python3 -m http.server`, points apt at it, runs `apt-get update` and `apt-get upgrade`. |
 
 It is **not** an apt cache that gets copied around. The disk holds a normal Ubuntu
 archive layout. apt on the air-gapped machine checks it with the regular
@@ -109,6 +109,8 @@ Use `--dry-run` to see the exact number before downloading.
 --engine auto|docker|podman  Container engine (default: auto: Docker if usable, else Podman)
 --dry-run                 Fetch indexes only and report the download size
 --debmirror-arg ARG       Extra debmirror argument (repeatable)
+--log FILE                Log file (default: see "Log file" below)
+--no-log                  No log file
 ```
 
 Run `./ubuntu-airgap.sh help` for the full text.
@@ -203,6 +205,27 @@ With Podman, the script also:
 Podman's `docker` command (the `podman-docker` package) is detected and handled
 as Podman.
 
+The container image (`ubuntu-airgap-mirror:<tag>`) is rebuilt once a day, so
+debmirror, snapd and the Ubuntu keyring come from current packages. The
+previous day's image is removed.
+
+### Log file
+
+Every command except `help` and `version` also writes everything it prints
+(stdout and stderr, without colour codes) to a log file. The file and its
+directory are created if they do not exist, and each run is appended after a
+`===== date  version  command` header line. The output on screen is unchanged.
+
+| Run as | Default log file |
+|---|---|
+| root (e.g. `sudo … install`) | `/var/log/ubuntu-airgap.log` |
+| a normal user (e.g. `download`) | `${XDG_STATE_HOME:-~/.local/state}/ubuntu-airgap/ubuntu-airgap.log` |
+
+Use `--log FILE` (or `LOG_FILE=` in the config file, or the
+`UBUNTU_AIRGAP_LOG` environment variable) for another file, and `--no-log`
+for none. If the file cannot be written, the script warns and goes on
+without a log.
+
 ## Air-gapped machine
 
 ```text
@@ -216,6 +239,7 @@ sudo ./ubuntu-airgap.sh install [options]
   --no-phased-all           Respect phased updates (default: take all updates)
   --install-setup-debs      Install the vendor .debs from --repo-deb
   --no-snaps                Don't install/refresh the snaps from the mirror
+  --log FILE / --no-log     Log file (default: /var/log/ubuntu-airgap.log)
 
 sudo ./ubuntu-airgap.sh snaps                         # only install/refresh snaps
 ./ubuntu-airgap.sh serve [--bind 0.0.0.0] [-p PORT]   # serve only (e.g. for apt install)
@@ -232,6 +256,7 @@ sudo ./ubuntu-airgap.sh restore                       # undo everything
 | `/etc/apt/preferences.d/ubuntu-airgap-*` | pinning from vendor repo-setup packages |
 | `/var/backups/ubuntu-airgap/<date>/` | the original apt sources, which are disabled while offline |
 | `/var/log/ubuntu-airgap-http.log` | HTTP server log; any 404s are reported after apt runs |
+| `/var/log/ubuntu-airgap.log` | everything the script printed (see [Log file](#log-file)) |
 
 To install more packages later, run `sudo ./ubuntu-airgap.sh serve` in one terminal
 and `sudo apt install …` in another. You can also use `install --keep-serving`.

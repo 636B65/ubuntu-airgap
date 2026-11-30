@@ -6,7 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Log file: every command (except `help`/`version`) also writes all its
+  output, without colour codes, to `/var/log/ubuntu-airgap.log` (root) or
+  `~/.local/state/ubuntu-airgap/ubuntu-airgap.log`. The file and its directory
+  are created if missing. `--log FILE`, `LOG_FILE=` or `UBUNTU_AIRGAP_LOG`
+  choose another file, `--no-log` turns it off.
+- `download` stops early when two repositories get the same name (the same
+  `--repo`, `--ppa` or `--repo-deb` given twice).
+
 ### Changed
+
+- The download container image is rebuilt once a day (it was cached forever,
+  so debmirror and snapd were never updated); the old image is removed.
+- `install` upgrades with `apt-get` (with `Upgrade-Allow-New`, as `apt upgrade`
+  does), since apt warns about its unstable CLI when its output is piped to
+  the log.
 
 - CI: ossf/scorecard-action back to 2.5.0. The 2.6.0 image on ghcr.io is broken
   (its amd64 manifest returns 404), so the Scorecard job could not start;
@@ -18,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--repo` with a local key file: the key was not found in the container when
   the spec had spaces around `=` (`key = ./k.gpg`) or the path held glob
   characters such as `[`, because the path was swapped by pattern substitution.
+- `--repo` values with a quote (`'`) no longer fail: fields are trimmed in
+  bash instead of with `xargs`.
+- `--repo-deb`: two URLs or files with the same file name no longer overwrite
+  each other; the second is stored as `PACKAGE_VERSION_ARCH.deb`, as is a URL
+  whose name does not end in `.deb` (which `--install-setup-debs` could not
+  install).
+- `--image` with a digest (`ubuntu@sha256:…`) or other characters that are not
+  allowed in an image tag.
+- debmirror's temporary User-Agent module directory is removed after use.
 - `restore` no longer moves numbered backup copies (`NAME.~1~`) into
   `sources.list.d`, where apt only warns about them.
 
