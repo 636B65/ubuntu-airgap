@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- End-to-end test: the mirror always contains the updated glibc packages. The
+  multiarch client downgrades glibc to the 26.04 release version, but the
+  package filter came only from the main client, which now starts with the
+  current glibc, so `libc-bin` was missing from the mirror (404).
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

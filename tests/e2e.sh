@@ -67,7 +67,11 @@ EOT
 
 # join package names into a regex alternation, escaping . and +
 re_join() { local IFS='|' s; s="$*"; s="${s//./\\.}"; s="${s//+/\\+}"; printf '%s' "$s"; }
-FILTER="/($(re_join "${UPG[@]}" hello "$PPA_PKG" "$EXTRA_PKG"))_"
+# The multiarch client below downgrades glibc to the 26.04 release version, so
+# the mirror needs the updated glibc .debs even when the client image above
+# already has them (then they are not in UPG).
+GLIBC=(libc6 libc-bin libc-gconv-modules-extra)
+FILTER="/($(re_join "${UPG[@]}" "${GLIBC[@]}" hello "$PPA_PKG" "$EXTRA_PKG"))_"
 if [[ "$AMD64V3" == 1 ]]; then
   # A v3-capable client switches its installed packages to their amd64v3 builds
   # (same version), so the mirror must contain those builds - like a full mirror.
