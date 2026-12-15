@@ -254,9 +254,14 @@ sudo ./ubuntu-airgap.sh restore                       # undo everything
 | `/etc/apt/apt.conf.d/90ubuntu-airgap` | phased updates, amd64v3 (`APT::Architecture-Variants "auto"`) |
 | `/etc/apt/keyrings/airgap-*.gpg` | keys for the extra repositories |
 | `/etc/apt/preferences.d/ubuntu-airgap-*` | pinning from vendor repo-setup packages |
-| `/var/backups/ubuntu-airgap/<date>/` | the original apt sources, which are disabled while offline |
+| `/var/backups/ubuntu-airgap/<timestamp>-<suffix>/` | the original apt sources, which are disabled while offline |
 | `/var/log/ubuntu-airgap-http.log` | HTTP server log; any 404s are reported after apt runs |
 | `/var/log/ubuntu-airgap.log` | everything the script printed (see [Log file](#log-file)) |
+
+The mirror server starts before APT files change. If preparing the configuration
+or refreshing the first set of indexes fails, `install` restores the configuration
+and active backup from before that attempt. This does not undo package or snap
+changes after a successful index refresh.
 
 To install more packages later, run `sudo ./ubuntu-airgap.sh serve` in one terminal
 and `sudo apt install …` in another. You can also use `install --keep-serving`.
