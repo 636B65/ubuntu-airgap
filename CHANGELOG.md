@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15
+
+### Fixed
+
+- Load `--config=FILE` before applying command-line overrides, just like
+  `--config FILE`. Report unreadable files instead of silently using defaults.
+
 ## [0.4.1] - 2026-12-15
 
 ### Fixed
@@ -225,7 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: ShellCheck, ruff, codespell, actionlint, markdownlint, unit tests, and an
   offline end-to-end test (amd64 and amd64v3). There is also a release workflow.
 
-[Unreleased]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/636B65/ubuntu-airgap/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/636B65/ubuntu-airgap/compare/v0.2.3...v0.3.0

@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 trap 'printf "ERROR: unexpected failure at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-VERSION="0.4.1"
+VERSION="0.4.2"
 SCRIPT_NAME="ubuntu-airgap.sh"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "$SELF")"
@@ -195,10 +195,16 @@ CMD="${1:-help}"; [[ $# -gt 0 ]] && shift
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [[ "${args[i]}" == "-c" || "${args[i]}" == "--config" ]]; then
-    cfg="${args[i+1]:-}"; [[ -r "$cfg" ]] || die "cannot read config file '$cfg'"
-    # shellcheck disable=SC1090
-    source "$cfg"
+    i=$((i + 1))
+    cfg="${args[i]:-}"
+  elif [[ "${args[i]}" == --config=* ]]; then
+    cfg="${args[i]#--config=}"
+  else
+    continue
   fi
+  [[ -r "$cfg" ]] || die "cannot read config file '$cfg'"
+  # shellcheck disable=SC1090
+  source "$cfg"
 done
 
 while [[ $# -gt 0 ]]; do
