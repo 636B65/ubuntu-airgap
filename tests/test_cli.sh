@@ -339,5 +339,7 @@ expect "log: not for help"        1 "" -- test -e "$tmp/help.log"
 # The airgap.conf.example must be valid bash
 expect "example config parses"  0 ""                        -- bash -n "$root/airgap.conf.example"
 
+expect "install APT rollback" 0 "" -- bash "$root/tests/test_install_rollback.sh" "$S"
+
 echo "----"; echo "passed: $pass  failed: $fail"
 [[ $fail -eq 0 ]]

@@ -57,7 +57,9 @@ INSTALL_SETUP_DEBS=0
 NO_SNAPS=0
 LOG_FILE="${UBUNTU_AIRGAP_LOG:-}"          # "" = default location, "none" = no log file
 
-SOURCES_FILE="/etc/apt/sources.list.d/ubuntu-airgap.sources"
+APT_SOURCES_LIST="/etc/apt/sources.list"
+APT_SOURCES_DIR="/etc/apt/sources.list.d"
+SOURCES_FILE="$APT_SOURCES_DIR/ubuntu-airgap.sources"
 APT_CONF_FILE="/etc/apt/apt.conf.d/90ubuntu-airgap"
 PREFS_PREFIX="/etc/apt/preferences.d/ubuntu-airgap-"
 KEYRING_DIR="/etc/apt/keyrings"
@@ -1130,7 +1132,8 @@ start_server() {
     exec "${runas[@]}" python3 -m http.server "$PORT" --bind "$BIND" --directory "$MIRROR_DIR"
   ) >>"$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
-  trap stop_server INT TERM
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   for _ in $(seq 50); do
     (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
     kill -0 "$SERVER_PID" 2>/dev/null || { cat "$SERVER_LOG" >&2; die "http.server failed to start"; }
@@ -1146,27 +1149,108 @@ stop_server() {
   SERVER_PID=""
 }
 
-backup_sources() {
-  # Disable all online apt sources by moving them into a backup directory.
-  # The first run creates the backup; later runs also sweep up sources that were
-  # added since (e.g. by installing a vendor repo-setup .deb), into the same backup.
-  local b f moved=0
+# Snapshot only the APT files this script can change. Keep the previous active
+# backup as well so a failed repeat install does not damage a future restore.
+APT_TRANSACTION_DIR=""
+APT_TRANSACTION_BACKUP=""
+APT_TRANSACTION_READY=0
+APT_TRANSACTION_FILES=()
+
+collect_apt_transaction_files() {
+  local f
+  APT_TRANSACTION_FILES=("$APT_SOURCES_LIST" "$SOURCES_FILE" "$APT_CONF_FILE" "$BACKUP_ROOT/ACTIVE")
+  for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources \
+           "$KEYRING_DIR"/airgap-*.gpg "$PREFS_PREFIX"*; do
+    [[ "$f" != "$SOURCES_FILE" && ( -e "$f" || -L "$f" ) ]] || continue
+    APT_TRANSACTION_FILES+=("$f")
+  done
+}
+
+begin_apt_transaction() {
+  local f b name
+  APT_TRANSACTION_DIR="$(mktemp -d)"
+  collect_apt_transaction_files
+  for f in "${APT_TRANSACTION_FILES[@]}"; do
+    if [[ -e "$f" || -L "$f" ]]; then
+      [[ -f "$f" || -L "$f" ]] || die "unexpected APT path: $f"
+      cp -a --parents -- "$f" "$APT_TRANSACTION_DIR"
+    fi
+  done
+  [[ ! -L "$BACKUP_ROOT/ACTIVE" ]] || die "unexpected APT backup indicator symlink"
   if [[ -f "$BACKUP_ROOT/ACTIVE" ]]; then
     b="$(cat "$BACKUP_ROOT/ACTIVE")"
+    name="${b#"$BACKUP_ROOT"/}"
+    [[ "$b" == "$BACKUP_ROOT/"* && "$name" =~ ^[0-9]{8}-[0-9]{6}(-[a-zA-Z0-9]+)?$ \
+       && -d "$b" && ! -L "$b" ]] || die "invalid active APT backup path: $b"
+    cp -a -- "$b" "$APT_TRANSACTION_DIR/active-backup"
   else
-    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$b/sources.list.d"
-    echo "$b" >"$BACKUP_ROOT/ACTIVE"
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-${APT_TRANSACTION_DIR##*.}"
+    [[ ! -e "$b" && ! -L "$b" ]] || die "APT backup path already exists: $b"
+  fi
+  APT_TRANSACTION_BACKUP="$b"
+  APT_TRANSACTION_READY=1
+}
+
+finish_apt_transaction() {
+  APT_TRANSACTION_READY=0
+  if [[ -n "$APT_TRANSACTION_DIR" ]]; then
+    if rm -rf -- "$APT_TRANSACTION_DIR"; then
+      APT_TRANSACTION_DIR=""
+    else
+      warn "Could not remove the temporary APT snapshot at $APT_TRANSACTION_DIR"
+    fi
+  fi
+}
+
+rollback_apt_transaction() {
+  local f saved failed=0
+  if [[ $APT_TRANSACTION_READY -eq 1 ]]; then
+    warn "Restoring APT configuration from before this setup attempt"
+    # Preserve the original list as well as newly installed files from the
+    # attempted update (for example a newly added mirror keyring).
+    local original=("${APT_TRANSACTION_FILES[@]}")
+    collect_apt_transaction_files
+    for f in "${APT_TRANSACTION_FILES[@]}"; do
+      rm -f -- "$f" || failed=1
+    done
+    for f in "${original[@]}"; do
+      saved="$APT_TRANSACTION_DIR/$f"
+      if [[ -e "$saved" || -L "$saved" ]]; then
+        cp -a -- "$saved" "$f" || failed=1
+      fi
+    done
+    if rm -rf -- "$APT_TRANSACTION_BACKUP"; then
+      if [[ -d "$APT_TRANSACTION_DIR/active-backup" ]]; then
+        cp -a -- "$APT_TRANSACTION_DIR/active-backup" "$APT_TRANSACTION_BACKUP" || failed=1
+      fi
+    else
+      failed=1
+    fi
+  fi
+  if [[ $failed -eq 0 ]]; then
+    finish_apt_transaction
+  else
+    warn "APT rollback incomplete; recovery snapshot retained in $APT_TRANSACTION_DIR"
+  fi
+}
+
+backup_sources() {
+  # The first run creates the backup; later runs also sweep up sources that were
+  # added since (e.g. by installing a vendor repo-setup .deb), into the same backup.
+  local b="$APT_TRANSACTION_BACKUP" f moved=0
+  mkdir -p "$b/sources.list.d"
+  if [[ ! -f "$BACKUP_ROOT/ACTIVE" ]]; then
+    printf '%s\n' "$b" >"$BACKUP_ROOT/ACTIVE"
     log "Disabling online apt sources (backup: $b)"
   fi
-  mkdir -p "$b/sources.list.d"
-  if grep -q -E '^[[:space:]]*deb' /etc/apt/sources.list 2>/dev/null; then
-    cp -a --backup=numbered /etc/apt/sources.list "$b/sources.list"
-    printf '# Disabled by ubuntu-airgap.sh - original saved in %s\n' "$b" >/etc/apt/sources.list
+  if grep -q -E '^[[:space:]]*deb' "$APT_SOURCES_LIST" 2>/dev/null; then
+    cp -a --backup=numbered "$APT_SOURCES_LIST" "$b/sources.list"
+    rm -f -- "$APT_SOURCES_LIST"
+    printf '# Disabled by ubuntu-airgap.sh - original saved in %s\n' "$b" >"$APT_SOURCES_LIST"
     moved=1
   fi
   shopt -s nullglob
-  for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+  for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources; do
     [[ "$f" == "$SOURCES_FILE" ]] && continue
     mv --backup=numbered "$f" "$b/sources.list.d/"
     moved=1; log "  disabled $f"
@@ -1175,11 +1259,18 @@ backup_sources() {
   if [[ $moved -eq 0 ]]; then log "Online apt sources are disabled (backup: $b)"; fi
 }
 
+refresh_apt_lists() {
+  # APT can otherwise return success after a download fails and it reuses old indexes.
+  apt-get -o APT::Update::Error-Mode=any update || { report_404; die "apt-get update failed"; }
+  report_404
+}
+
 write_apt_config() {
   local url="http://127.0.0.1:$PORT" type name path suites comps key keypath arch v3=0
   mkdir -p "$KEYRING_DIR"
   grep -q '^arches|.*amd64v3' "$MIRROR_DIR/$MANIFEST_NAME" && v3=1
   log "Writing $SOURCES_FILE"
+  rm -f -- "$SOURCES_FILE"
   {
     echo "# Generated by ubuntu-airgap.sh from $MIRROR_DIR"
     echo "# Served by: sudo $SCRIPT_NAME serve   (python3 http.server on port $PORT)"
@@ -1209,6 +1300,7 @@ write_apt_config() {
   done <"$MIRROR_DIR/$MANIFEST_NAME"
 
   log "Writing $APT_CONF_FILE"
+  rm -f -- "$APT_CONF_FILE"
   {
     echo "// Generated by ubuntu-airgap.sh"
     echo "Acquire::Retries \"1\";"
@@ -1373,13 +1465,14 @@ cmd_install() {
   sed -n 's/^# ubuntu-airgap mirror manifest - generated /    built: /p' "$MIRROR_DIR/$MANIFEST_NAME"
   grep '^repo|' "$MIRROR_DIR/$MANIFEST_NAME" | awk -F'|' '{printf "    %-28s %s [%s]\n", $2, $4, $5}'
   preflight_warnings
+  start_server
+  begin_apt_transaction
   backup_sources
   write_apt_config
-  start_server
 
   log "apt-get update"
-  apt-get update || { report_404; die "apt-get update failed"; }
-  report_404
+  refresh_apt_lists
+  finish_apt_transaction
 
   if [[ $INSTALL_SETUP_DEBS -eq 1 ]]; then
     local debs=() p
@@ -1400,8 +1493,10 @@ cmd_install() {
       local tmpd; tmpd="$(mktemp -d)"; cp "${debs[@]}" "$tmpd/"; chmod 755 "$tmpd"; chmod 644 "$tmpd"/*.deb
       DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmpd"/*.deb
       rm -rf "$tmpd"
+      begin_apt_transaction
       backup_sources              # disable the online sources they just added
-      apt-get update || { report_404; die "apt-get update failed"; }
+      refresh_apt_lists
+      finish_apt_transaction
     elif ! grep -q '^setupdeb|' "$MIRROR_DIR/$MANIFEST_NAME"; then
       warn "--install-setup-debs: this mirror contains no setup packages"
     fi
@@ -1447,11 +1542,11 @@ cmd_restore() {
   rm -f "$SOURCES_FILE" "$APT_CONF_FILE" "$KEYRING_DIR"/airgap-*.gpg "$PREFS_PREFIX"*
   if [[ -f "$BACKUP_ROOT/ACTIVE" ]]; then
     local b; b="$(cat "$BACKUP_ROOT/ACTIVE")"
-    if [[ -f "$b/sources.list" ]]; then cp -a "$b/sources.list" /etc/apt/sources.list; fi
+    if [[ -f "$b/sources.list" ]]; then cp -a "$b/sources.list" "$APT_SOURCES_LIST"; fi
     # numbered copies (NAME.~1~) from disabling the same file twice stay in the
     # backup: apt would only warn about their invalid file extension
     shopt -s nullglob
-    for f in "$b"/sources.list.d/*; do [[ "$f" == *.~[0-9]*~ ]] || mv "$f" /etc/apt/sources.list.d/; done
+    for f in "$b"/sources.list.d/*; do [[ "$f" == *.~[0-9]*~ ]] || mv "$f" "$APT_SOURCES_DIR/"; done
     shopt -u nullglob
     rm -f "$BACKUP_ROOT/ACTIVE"
     log "Original apt sources restored from $b"
@@ -1460,7 +1555,13 @@ cmd_restore() {
   fi
 }
 
-on_exit() { stop_server; finish_log; }
+on_exit() {
+  local status=$?
+  rollback_apt_transaction
+  stop_server
+  finish_log
+  return "$status"
+}
 trap on_exit EXIT
 case "$CMD" in
   download|install|snaps|serve|restore) start_log "${args[@]}" ;;
