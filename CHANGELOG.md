@@ -6,7 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
 ### Fixed
+
+- Preserve the original APT configuration when offline setup fails and
+  keep separate backups for repeated installation attempts.
 
 - End-to-end test: the mirror always contains the updated glibc packages. The
   multiarch client downgrades glibc to the 26.04 release version, but the
@@ -220,7 +225,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: ShellCheck, ruff, codespell, actionlint, markdownlint, unit tests, and an
   offline end-to-end test (amd64 and amd64v3). There is also a release workflow.
 
-[Unreleased]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/636B65/ubuntu-airgap/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/636B65/ubuntu-airgap/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/636B65/ubuntu-airgap/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/636B65/ubuntu-airgap/compare/v0.2.2...v0.2.3
