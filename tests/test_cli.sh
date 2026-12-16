@@ -57,6 +57,8 @@ DEST=/nonexistent/should/be/overridden
 PPAS=("bad ppa from config")
 EOF
 expect "config file is read"    nonzero "OWNER/NAME"        -- "$S" download -c "$tmp/cfg"
+expect "inline config file is read" nonzero "OWNER/NAME" -- "$S" download --config="$tmp/cfg"
+expect "missing inline config" nonzero "cannot read config" -- "$S" download --config="$tmp/nope"
 expect "missing config file"    nonzero "cannot read config" -- "$S" download -c "$tmp/nope"
 
 # Container engine detection, with fake docker/podman commands first in PATH.
