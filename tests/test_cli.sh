@@ -368,10 +368,23 @@ expect "serve on another address" 0 "Serving until Ctrl-C" -- bash -c \
 bh="$tmp/bh/dists/s"; mkdir -p "$bh/main/by-hash/SHA256"; echo index >"$bh/main/Packages"
 hash="$(sha256sum "$bh/main/Packages" | cut -d' ' -f1)"; printf 'in' >"$bh/main/by-hash/SHA256/$hash"
 printf 'Acquire-By-Hash: yes\nSHA256:\n %s 6 main/Packages\n' "$hash" >"$bh/Release"
-# shellcheck disable=SC2016  # expanded by the inner bash
-expect "by-hash: repaired"        0 "1 new entries" -- bash -c "$(sed -n '/^make_by_hash() {/,/^}/p' "$S")"'; make_by_hash "$1"' _ "$tmp/bh"
+repair_hashes() {
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  bash -c "$(sed -n '/^make_by_hash() {/,/^}/p' "$S")"'; make_by_hash "$1"' _ "$tmp/bh"
+}
+expect "by-hash: repaired"        0 "1 new entries" -- repair_hashes
+# Replace the link with a separate copy, as on exFAT, without changing its size.
+rm "$bh/main/by-hash/SHA256/$hash"
+echo wrong >"$bh/main/by-hash/SHA256/$hash"
+expect "by-hash: wrong bytes"     0 "1 new entries" -- repair_hashes
+expect "by-hash: verified"        0 "0 new entries" -- repair_hashes
 expect "by-hash: content"         0 "^index$" -- cat "$bh/main/by-hash/SHA256/$hash"
 expect "by-hash: nothing else"    0 "^$hash$" -- ls -A "$bh/main/by-hash/SHA256"
+
+rm "$bh/main/by-hash/SHA256/$hash"
+echo wrong >"$bh/main/Packages"
+expect "by-hash: bad source" nonzero "index does not match Release" -- repair_hashes
+expect "by-hash: bad source not published" 1 "" -- test -e "$bh/main/by-hash/SHA256/$hash"
 
 expect "install APT rollback" 0 "" -- bash "$root/tests/test_install_rollback.sh" "$S"
 
