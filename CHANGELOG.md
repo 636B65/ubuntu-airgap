@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-23
+
+### Fixed
+
+- Check SHA-256 as well as size before reusing a by-hash index. Repair
+  same-size corruption from a verified source and stop if that source
+  does not match the repository's Release file.
+
 ## [0.4.3] - 2026-12-23
 
 ### Fixed

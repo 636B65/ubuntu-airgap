@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 trap 'printf "ERROR: unexpected failure at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-VERSION="0.4.3"
+VERSION="0.4.4"
 SCRIPT_NAME="ubuntu-airgap.sh"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "$SELF")"
@@ -637,7 +637,17 @@ PY
 # the real archive (apt asks for these first when Acquire-By-Hash: yes).
 make_by_hash() {
   python3 -I - "$1" <<'PY'
-import os, sys, shutil
+import hashlib, os, sys, shutil
+
+def matches(path, size, digest):
+    if not os.path.isfile(path) or os.path.getsize(path) != size:
+        return False
+    checksum = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest() == digest
+
 root = sys.argv[1]
 made = 0
 for dirpath, dirnames, filenames in os.walk(root):
@@ -657,16 +667,19 @@ for dirpath, dirnames, filenames in os.walk(root):
             continue
         if section != "SHA256" or not l.strip():
             continue
-        h, _size, name = l.split()
+        h, size, name = l.split()
         src = os.path.join(dirpath, name)
         if not os.path.isfile(src):
             continue
         d = os.path.join(os.path.dirname(src), "by-hash", "SHA256")
         keep.setdefault(d, set()).add(h)
         dst = os.path.join(d, h)
-        # an interrupted copy (Ctrl-C, disk full) can be left with the wrong size
-        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
+        # Even a complete copy can contain the wrong bytes. Never publish
+        # an index under a digest that no longer matches the original.
+        if matches(dst, int(size), h):
             continue
+        if not matches(src, int(size), h):
+            sys.exit(f"index does not match Release: {src}")
         os.makedirs(d, exist_ok=True)
         tmp = os.path.join(d, ".tmp")
         if os.path.exists(tmp):
