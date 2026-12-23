@@ -117,14 +117,19 @@ class Spec(unittest.TestCase):
 
 
 class SnapChannel(unittest.TestCase):
-    INFO = {"name": "firefox", "default-track": "latest", "channel-map": [
-        {"revision": n, "channel": {"architecture": "amd64", "track": track, "risk": risk}}
-        for n, (track, risk) in enumerate([("latest", "stable"), ("latest", "beta"), ("esr", "stable"), ("esr", "beta")])]}
-
     def test_risk_track_and_both(self):
+        channels = [("latest", "stable"), ("latest", "beta"), ("esr", "stable"), ("esr", "beta")]
+        info = {
+            "name": "firefox",
+            "default-track": "latest",
+            "channel-map": [
+                {"revision": n, "channel": {"architecture": "amd64", "track": track, "risk": risk}}
+                for n, (track, risk) in enumerate(channels)
+            ],
+        }
         for channel, revision in (("latest/stable", 0), ("beta", 1), ("esr", 2), ("esr/beta", 3)):
             with self.subTest(channel=channel):
-                self.assertEqual(helper.snap_channel(self.INFO, channel)["revision"], revision)
+                self.assertEqual(helper.snap_channel(info, channel)["revision"], revision)
 
 
 class StoreGet(unittest.TestCase):
