@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+### Fixed
+
+- `download --dry-run --package-filter REGEX` never deletes anything. When the
+  filter matched no packages, it removed the existing mirror of that repository.
+- `--bind ADDR` works with one of the machine's own LAN addresses. The script
+  waited for the server on 127.0.0.1 and stopped with an error.
+- An interrupted download to an exFAT or FAT disk (Ctrl-C, disk full) can no longer
+  leave broken `by-hash` files behind; the next download replaces existing ones.
+- `--snap NAME=TRACK`, such as `firefox=esr`, means TRACK/stable, as with `snap`.
+
 ## [0.4.2] - 2026-12-15
 
 ### Fixed

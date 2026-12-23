@@ -341,6 +341,38 @@ expect "log: not for help"        1 "" -- test -e "$tmp/help.log"
 # The airgap.conf.example must be valid bash
 expect "example config parses"  0 ""                        -- bash -n "$root/airgap.conf.example"
 
+# A dry run must not remove packages when nothing matches --package-filter
+# (debmirror then refuses to work on an existing mirror)
+mkdir -p "$tmp/dry/bin" "$tmp/dry/ubuntu/pool"; echo deb >"$tmp/dry/ubuntu/pool/a.deb"
+printf '#!/bin/sh\necho "No packages after parsing Packages and Sources files!"; exit 1\n' >"$tmp/dry/bin/debmirror"
+chmod +x "$tmp/dry/bin/debmirror"
+dry_run() {
+  PATH="$tmp/dry/bin:$PATH" bash -c "set -uo pipefail; sleep() { :; }; verify_dists() { :; }
+    log() { :; }; warn() { echo \"\$*\"; }; die() { echo \"\$*\"; exit 1; }
+    DRY_RUN=1 PACKAGE_FILTER=nothing CONTENTS=0; DEBMIRROR_EXTRA=()
+    $(sed -n '/^run_debmirror() {/,/^}/p' "$S")
+    run_debmirror '$tmp/dry/ubuntu' http h r d s k amd64"
+}
+expect "dry run: no match is fine" 0 "match --package-filter$" -- dry_run
+expect "dry run: mirror untouched" 0 "^deb$" -- cat "$tmp/dry/ubuntu/pool/a.deb"
+
+# --bind with another local address than 127.0.0.1
+mkdir -p "$tmp/bind"; echo "arches|amd64" >"$tmp/bind/airgap-mirror.conf"
+# shellcheck disable=SC2016  # expanded by the inner bash
+expect "serve on another address" 0 "Serving until Ctrl-C" -- bash -c \
+  '"$1" serve -m "$2" --bind 127.0.0.2 -p 18099 --no-log & pid=$!
+   for _ in $(seq 80); do (exec 3<>/dev/tcp/127.0.0.2/18099) 2>/dev/null && break; sleep 0.1; done
+   sleep 1; kill $pid; wait $pid; [[ $? -eq 143 ]]' _ "$S" "$tmp/bind"
+
+# by-hash: a file left half-written by an interrupted copy is replaced
+bh="$tmp/bh/dists/s"; mkdir -p "$bh/main/by-hash/SHA256"; echo index >"$bh/main/Packages"
+hash="$(sha256sum "$bh/main/Packages" | cut -d' ' -f1)"; printf 'in' >"$bh/main/by-hash/SHA256/$hash"
+printf 'Acquire-By-Hash: yes\nSHA256:\n %s 6 main/Packages\n' "$hash" >"$bh/Release"
+# shellcheck disable=SC2016  # expanded by the inner bash
+expect "by-hash: repaired"        0 "1 new entries" -- bash -c "$(sed -n '/^make_by_hash() {/,/^}/p' "$S")"'; make_by_hash "$1"' _ "$tmp/bh"
+expect "by-hash: content"         0 "^index$" -- cat "$bh/main/by-hash/SHA256/$hash"
+expect "by-hash: nothing else"    0 "^$hash$" -- ls -A "$bh/main/by-hash/SHA256"
+
 expect "install APT rollback" 0 "" -- bash "$root/tests/test_install_rollback.sh" "$S"
 
 echo "----"; echo "passed: $pass  failed: $fail"

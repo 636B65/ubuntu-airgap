@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 trap 'printf "ERROR: unexpected failure at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-VERSION="0.4.2"
+VERSION="0.4.3"
 SCRIPT_NAME="ubuntu-airgap.sh"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "$SELF")"
@@ -534,7 +534,7 @@ PERL
   local try out delay
   out="$(mktemp)"
   for try in 1 2 3 4 5; do
-    if [[ -n "$PACKAGE_FILTER" && -d "$target" ]] && [[ -z "$(find "$target" -name '*.deb' -print -quit)" ]]; then
+    if [[ $DRY_RUN -eq 0 && -n "$PACKAGE_FILTER" && -d "$target" ]] && [[ -z "$(find "$target" -name '*.deb' -print -quit)" ]]; then
       rm -rf "$target"
     fi
     if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -rf "$out" "$ualib"; return 0; fi
@@ -543,6 +543,10 @@ PERL
     # refuses. Those .debs no longer match the filter (debmirror's cleanup
     # would delete them anyway), so mirror the pocket into a fresh directory.
     if [[ -n "$PACKAGE_FILTER" ]] && grep -q '^No packages after parsing' "$out"; then
+      if [[ $DRY_RUN -eq 1 ]]; then      # nothing to download; never touch the mirror
+        warn "no packages in $dists ($sections) match --package-filter"
+        rm -rf "$out" "$ualib"; return 0
+      fi
       warn "no packages in $dists ($sections) match --package-filter; mirroring index files only"
       rm -rf "$target"
       if debmirror "${a[@]}" "$target" 2>&1 | tee "$out" && verify_dists "$target" "$method://$host/${root#/}"; then rm -rf "$out" "$ualib"; return 0; fi
@@ -660,13 +664,18 @@ for dirpath, dirnames, filenames in os.walk(root):
         d = os.path.join(os.path.dirname(src), "by-hash", "SHA256")
         keep.setdefault(d, set()).add(h)
         dst = os.path.join(d, h)
-        if os.path.exists(dst):
+        # an interrupted copy (Ctrl-C, disk full) can be left with the wrong size
+        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
             continue
         os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, ".tmp")
+        if os.path.exists(tmp):
+            os.unlink(tmp)
         try:
-            os.link(src, dst)
+            os.link(src, tmp)
         except OSError:            # e.g. exFAT/FAT: no hard links
-            shutil.copyfile(src, dst)
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
         made += 1
     # drop by-hash entries that are no longer referenced
     for d, hashes in keep.items():
@@ -871,7 +880,9 @@ NO_BASE_TYPES = {"base", "os", "snapd", "kernel"}
 
 
 def snap_channel(info, channel):
-    """Pick the amd64 channel-map entry for 'risk' or 'track/risk'."""
+    """Pick the amd64 channel-map entry for 'risk', 'track' or 'track/risk'."""
+    if channel not in ("stable", "candidate", "beta", "edge") and "/" not in channel:
+        channel += "/stable"       # like snapd: "esr" is esr/stable
     track, _, risk = channel.rpartition("/")
     track = track or info.get("default-track") or "latest"
     for cm in info["channel-map"]:
@@ -1115,10 +1126,15 @@ find_mirror() {
   [[ -f "$MIRROR_DIR/$MANIFEST_NAME" ]] || die "'$MIRROR_DIR' is not a mirror (missing $MANIFEST_NAME)"
 }
 
+# The address this machine reaches its own server at: --bind may be one of its
+# LAN addresses, and then nothing listens on 127.0.0.1
+local_addr() { case "$BIND" in 0.0.0.0|::) echo 127.0.0.1 ;; *) echo "$BIND" ;; esac; }
+
 SERVER_PID=""
 start_server() {
+  local addr; addr="$(local_addr)"
   command -v python3 >/dev/null || die "python3 not found"
-  if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+  if (exec 3<>"/dev/tcp/$addr/$PORT") 2>/dev/null; then
     die "port $PORT is already in use (choose another with --port)"
   fi
   local runas=()
@@ -1141,7 +1157,7 @@ start_server() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   for _ in $(seq 50); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
+    (exec 3<>"/dev/tcp/$addr/$PORT") 2>/dev/null && return 0
     kill -0 "$SERVER_PID" 2>/dev/null || { cat "$SERVER_LOG" >&2; die "http.server failed to start"; }
     sleep 0.2
   done
@@ -1272,7 +1288,9 @@ refresh_apt_lists() {
 }
 
 write_apt_config() {
-  local url="http://127.0.0.1:$PORT" type name path suites comps key keypath arch v3=0
+  local url type name path suites comps key keypath arch v3=0
+  url="$(local_addr)"; [[ "$url" == *:* ]] && url="[$url]"      # IPv6
+  url="http://$url:$PORT"
   mkdir -p "$KEYRING_DIR"
   grep -q '^arches|.*amd64v3' "$MIRROR_DIR/$MANIFEST_NAME" && v3=1
   log "Writing $SOURCES_FILE"
